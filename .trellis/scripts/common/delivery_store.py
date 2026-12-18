@@ -73,9 +73,9 @@ class _ContentObservation:
         return self.aggregates[serialized]
 
 
-def _checked_path(path: Path, root: Path) -> Path:
-    """Preserve known Task-store aliases; reject nested artifact symlinks."""
-    require_project_path(path, root)
+def _checked_path(path: Path, root: Path, *, allow_leaf_symlink: bool = False) -> Path:
+    """Preserve Task-store aliases and validate all traversed components."""
+    require_project_path(path.parent if allow_leaf_symlink else path, root)
     try:
         parts = path.relative_to(root).parts
     except ValueError:
@@ -85,6 +85,8 @@ def _checked_path(path: Path, root: Path) -> Path:
         current = current / part
         allowed_store_alias = (parts[:index + 1] in ((".trellis",), (".trellis", "tasks"))
                                or (index == 2 and parts[:2] == (".trellis", "tasks") and part != "archive"))
+        if allow_leaf_symlink and index == len(parts) - 1:
+            break
         if current.is_symlink() and not allowed_store_alias:
             fail("invalid_locator", f"nested symlink: {current}")
         if current.is_symlink() and allowed_store_alias and not current.is_dir():
@@ -172,7 +174,7 @@ class GitCandidateContent:
                     continue
                 if entry.mode == "160000" and entry.kind == "commit":
                     continue
-                if entry.kind != "blob" or entry.mode not in ("100644", "100755"):
+                if entry.kind != "blob" or entry.mode not in ("100644", "100755", "120000"):
                     fail("invalid_git_fact", locator)
                 (reused if entry.oid in self._hashes else pending).append(entry.oid)
             # Larger finite batches amortize process startup for broad historical
@@ -206,15 +208,13 @@ def _tree_content_entry(locator: str, entry: TreeEntry | None, hashes: dict[str,
         return [locator, None, None]
     if entry.mode == "160000" and entry.kind == "commit":
         return [locator, 0o160000, entry.oid]
+    if entry.mode == "120000":
+        return [locator, 0o120000, hashes[entry.oid]]
     return [locator, 0o755 if entry.mode == "100755" else 0o644, hashes[entry.oid]]
 
 
-def _candidate_gitlinks(root: Path, paths: list[str]) -> dict[str, str | None]:
-    """Observe only parent index/tree metadata, never a submodule checkout.
-
-    None marks a staged deletion of a HEAD gitlink. Regular index entries keep
-    the public candidate's ordinary mutable-workspace behavior.
-    """
+def _candidate_link_metadata(root: Path, paths: list[str]) -> tuple[dict[str, str | None], set[str]]:
+    """Read gitlink pointers and identify tracked symlink leaves from the parent index."""
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env["LC_ALL"] = "C"
     try:
@@ -222,13 +222,14 @@ def _candidate_gitlinks(root: Path, paths: list[str]) -> dict[str, str | None]:
                                capture_output=True, timeout=20, env=env)
         if probe.returncode:
             if b"not a git repository" in probe.stderr:
-                return {}  # Explicit Git-mode regular files also work outside Git.
+                return {}, set()  # Explicit Git-mode regular files also work outside Git.
             fail("invalid_git_fact", "cannot detect parent repository")
         if probe.stdout.strip() != b"true":
-            return {}
+            return {}, set()
         selected = set(paths)
         indexed = set()
         links: dict[str, str | None] = {}
+        symlinks: set[str] = set()
         args = ["git", "--literal-pathspecs", "-C", str(root), "ls-files", "--stage", "-z", "--"]
         for command in selected_path_commands(args, paths):
             output = subprocess.run(command, capture_output=True, check=True, timeout=20, env=env).stdout
@@ -245,6 +246,8 @@ def _candidate_gitlinks(root: Path, paths: list[str]) -> dict[str, str | None]:
                 indexed.add(locator)
                 if mode == "160000":
                     links[locator] = oid
+                elif mode == "120000":
+                    symlinks.add(locator)
         missing = selected - indexed
         if missing:
             head = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", "HEAD"],
@@ -255,9 +258,9 @@ def _candidate_gitlinks(root: Path, paths: list[str]) -> dict[str, str | None]:
                         links[locator] = None
             elif head.returncode != 1:
                 fail("invalid_git_fact", "cannot read parent HEAD")
-        return links
+        return links, symlinks
     except FileNotFoundError:
-        return {}  # Explicit Git-mode regular files do not require Git installed.
+        return {}, set()  # Explicit Git-mode regular files do not require Git installed.
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         if isinstance(exc, DeliveryError):
             raise
@@ -279,15 +282,18 @@ def _candidate_content_ref(root: Path, paths: list[str], kind: str | None = None
         relative_path(locator)
         if _reserved(locator):
             fail("invalid_candidate", f"lifecycle/private file {locator}")
-    links = _candidate_gitlinks(root, paths) if kind == "git" else {}
+    links, symlinks = _candidate_link_metadata(root, paths) if kind == "git" else ({}, set())
     entries = []
     for locator in sorted(paths):
         if locator in links:
             oid = links[locator]
             entries.append([locator, None, None] if oid is None else [locator, 0o160000, oid])
             continue
-        path = _checked_path(root / locator, root)
-        if not path.exists():
+        path = _checked_path(root / locator, root, allow_leaf_symlink=locator in symlinks)
+        if locator in symlinks and path.is_symlink():
+            link_bytes = os.readlink(os.fsencode(path))
+            entries.append([locator, 0o120000, hashlib.sha256(link_bytes).hexdigest()])
+        elif not path.exists():
             entries.append([locator, None, None])
         elif path.is_file():
             mode = path.stat().st_mode
@@ -354,7 +360,7 @@ def _verify_commit(root: Path, result: dict, observation: _ContentObservation | 
         if entry is not None:
             if entry.mode == "160000" and entry.kind == "commit":
                 continue
-            if entry.kind != "blob" or entry.mode not in ("100644", "100755"):
+            if entry.kind != "blob" or entry.mode not in ("100644", "100755", "120000"):
                 fail("invalid_git_fact", locator)
             if entry.oid not in hashes:
                 pending.append(entry.oid)

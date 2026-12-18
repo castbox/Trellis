@@ -383,9 +383,9 @@ entries may share the aggregate digest computation, but each input's expected
 digest is compared independently. Never cache a previous validation conclusion.
 
 Immutable tree lookup preserves literal accepted paths, including UTF-8,
-whitespace, tabs and newlines. Trees and symlinks retain their existing
-invalid_git_fact outcome; gitlinks use parent-tree pointer identity and genuine
-missing entries retain deletion semantics.
+whitespace, tabs and newlines. Trees return `invalid_git_fact`. Symlinks use the
+link-text blob hash, gitlinks use the parent-tree pointer, and missing entries
+retain deletion semantics.
 Exact full commit object checks and isolated Git environment remain required.
 Historical success still verifies the actual immutable outcome; exact unchanged
 retry still recovers the original fact without writing a second fact.
@@ -421,9 +421,10 @@ consumer compares its expected candidate independently. Repeated blob identities
 share raw-content SHA256 facts within that context. Identical serialized entries
 may share an aggregate SHA256 only after current-input validation. A cached hash
 does not bypass the Git availability/type check. Missing paths retain deletion
-entries; directories and symlinks fail. Gitlinks emit the parent-tree pointer
-without requiring the referenced child commit object. Literal path lookup and the
-original compact UTF-8 digest serialization remain unchanged. There are no
+entries. Directories fail. Symlinks use mode 120000 and the link-text blob hash.
+Gitlinks emit the parent-tree pointer without requiring the referenced child
+commit object. Literal path lookup and the original compact UTF-8 digest
+serialization remain unchanged. There are no
 caller-supplied hash facts or persistent cache files.
 
 `close()` clears reduced facts and rejects later use with `invalid_git_fact`.
@@ -515,7 +516,7 @@ remain under original-owner recovery and must not be re-executed on upgrade.
 | Selected unresolved index stages | invalid_candidate |
 | Exact parent commit has a different pointer | candidate_mismatch |
 | Gitlink references an unavailable child commit | Accepted without child object access |
-| Selected ordinary directory/symlink | Existing rejection boundary |
+| Selected directory or untracked worktree symlink | Existing rejection boundary |
 
 ### 5. Good/Base/Bad Cases
 
