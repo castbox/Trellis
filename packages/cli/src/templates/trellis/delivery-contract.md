@@ -253,11 +253,20 @@ retains ordinary workspace-byte semantics. Gitlink handling never enters the
 child checkout or requires its HEAD, cleanliness, initialization, internal files
 or target object availability. No submodule init/update/fetch is performed.
 
+Git-mode candidates can select a symlink leaf tracked with stage-0 index mode
+`120000`. Capture hashes the raw link text through `readlink`, including for dangling
+links. Commit verification and `GitCandidateContent` hash the corresponding
+`120000` blob. Both use the triple `[path,40960,SHA256(link text)]`, with a bare
+hex SHA256 digest. Changing the destination's content has no effect on the link's
+triple. A missing leaf is absence, and a regular file in its place uses the
+ordinary file encoding. Untracked symlinks, symlink parents outside of existing
+Task-store aliases, and Git-free candidate symlinks retain their rejection rules.
+
 Regular-file candidates still observe workspace bytes and executable bits, even
 when the index differs; explicit `git` mode for ordinary files remains usable
-outside Git. `git_free` behavior and ordinary directory/symlink exclusions are
-unchanged. The distinct gitlink mode identifies this additive encoding without
-changing existing ordinary-file hashes. Old unexecuted candidates which mistook
+outside Git. Candidate directories remain invalid. The distinct link modes
+identify the additive encodings without changing existing ordinary-file hashes.
+Old unexecuted candidates which mistook
 an absent gitlink checkout for deletion require original-owner preparation and
 affected gate refresh when their identity no longer verifies. Already-produced
 commit/publication/delivery outcomes use original-owner historical recovery;

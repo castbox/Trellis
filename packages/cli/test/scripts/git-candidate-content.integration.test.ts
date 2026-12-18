@@ -88,7 +88,7 @@ assert len(calls)==3,calls
 `);
   });
 
-  it("#3 rejects refs, non-commit objects and non-regular tree entries independently after reuse", () => {
+  it("#3 rejects refs, non-commit objects and directories independently after reuse", () => {
     run(`
 git('tag','-a','label','-m','annotated')
 blob=git('rev-parse','HEAD:plain');tag=git('rev-parse','label')
@@ -102,8 +102,10 @@ with store.GitCandidateContent(root) as reader:
     for invalid in ('HEAD','label',commit[:12],commit.upper(),blob,tag,'0'*40):
         rejected('invalid_git_fact',lambda:reader.content_ref(invalid,['plain']))
         rejected('invalid_git_fact',lambda:reader.content_ref(invalid,['deleted']))
-    for invalid in ('directory','link'):
-        rejected('invalid_git_fact',lambda:reader.content_ref(typed,[invalid]))
+    rejected('invalid_git_fact',lambda:reader.content_ref(typed,['directory']))
+    link_hash=hashlib.sha256((root/'plain').read_bytes()).hexdigest()
+    link_entries=json.dumps([['link',0o120000,link_hash]],separators=(',',':')).encode()
+    assert reader.content_ref(typed,['link'])=='sha256:'+hashlib.sha256(link_entries).hexdigest()
     rejected('invalid_git_fact',lambda:reader.content_ref(typed,['directory','directory/file']))
     assert reader.content_ref(typed,['submodule'])==store.candidate_content_ref(root,['submodule'],'git')
 `);

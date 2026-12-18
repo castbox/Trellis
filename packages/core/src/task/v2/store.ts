@@ -18,7 +18,7 @@ export interface ApplyTaskV2Options extends TaskStoreOptions {
   verifyFact?: (fact: DeliveryFact | PublicationFact) => boolean;
 }
 function digest(bytes: string | Buffer): string { return createHash("sha256").update(bytes).digest("hex"); }
-function contained(root: string, locator: string, mayNotExist = false, ownedTaskRoots = true): string {
+function contained(root: string, locator: string, mayNotExist = false, ownedTaskRoots = true, allowLeafSymlink = false): string {
   relativePath(locator); const base = fs.realpathSync(root); const target = path.resolve(base, locator);
   if (!target.startsWith(base + path.sep)) fail("invalid_locator", locator);
   // Validate every existing component; do not follow nested symlinks at write/read boundaries.
@@ -30,6 +30,7 @@ function contained(root: string, locator: string, mayNotExist = false, ownedTask
     try { stat = fs.lstatSync(current); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT" && mayNotExist) break; fail("missing_locator", locator); }
     if (stat.isSymbolicLink()) {
+      if (allowLeafSymlink && index === parts.length - 1) break;
       // Preserve established user-selected .trellis/tasks/direct-task roots.
       // Files and nested archive/planning components never become root aliases.
       const ownedRoot = ownedTaskRoots && parts[0] === ".trellis" &&
@@ -154,17 +155,19 @@ function* selectedGitRows(root: string, args: string[], paths: string[]): Genera
   if (batch.length) yield* rows(batch);
 }
 
-/** Parent metadata only: null denotes a staged deletion of a HEAD gitlink. */
-function candidateGitlinks(root: string, paths: string[]): Map<string, string | null> {
+/** Read gitlink pointers and identify tracked symlink leaves from the parent index. */
+function candidateLinkMetadata(root: string, paths: string[]): { links: Map<string, string | null>; symlinks: Set<string> } {
+  const links = new Map<string, string | null>();
+  const symlinks = new Set<string>();
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
   const probe = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: root, env: { ...env, LC_ALL: "C" }, encoding: "utf8" });
   if (probe.status !== 0) {
-    if ((probe.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return new Map();
-    if (probe.stderr?.includes("not a git repository")) return new Map();
+    if ((probe.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return { links, symlinks };
+    if (probe.stderr?.includes("not a git repository")) return { links, symlinks };
     fail("invalid_git_fact", "cannot detect parent repository");
   }
-  if (probe.stdout.trim() !== "true") return new Map();
-  const selected = new Set(paths); const indexed = new Set<string>(); const links = new Map<string, string | null>();
+  if (probe.stdout.trim() !== "true") return { links, symlinks };
+  const selected = new Set(paths); const indexed = new Set<string>();
   for (const row of selectedGitRows(root, ["ls-files", "--stage", "-z"], paths)) {
     if (!row) continue;
     const tab = row.indexOf("\t"); const locator = row.slice(tab + 1);
@@ -173,6 +176,7 @@ function candidateGitlinks(root: string, paths: string[]): Map<string, string | 
     if (stage !== "0") fail("invalid_candidate", `unmerged index entry: ${locator}`);
     indexed.add(locator);
     if (mode === "160000" && oid) links.set(locator, oid);
+    else if (mode === "120000") symlinks.add(locator);
   }
   if (paths.some((locator) => !indexed.has(locator))) {
     const head = spawnSync("git", ["rev-parse", "--verify", "--quiet", "HEAD"], { cwd: root, env, encoding: "utf8" });
@@ -183,7 +187,7 @@ function candidateGitlinks(root: string, paths: string[]): Map<string, string | 
       }
     } else if (head.status !== 1) fail("invalid_git_fact", "cannot read parent HEAD");
   }
-  return links;
+  return { links, symlinks };
 }
 
 /** Git fingerprints retain Git's executable bit; Git-free fingerprints retain full file permissions. */
@@ -196,14 +200,20 @@ export function computeCandidateContentRef(root: string, paths: string[], kind?:
     relativePath(locator);
     if (reservedCandidatePath(locator)) fail("invalid_candidate", `lifecycle/private file ${locator}`);
   }
-  const links = kind === "git" ? candidateGitlinks(root, paths) : new Map<string, string | null>();
+  const { links, symlinks } = kind === "git" ? candidateLinkMetadata(root, paths)
+    : { links: new Map<string, string | null>(), symlinks: new Set<string>() };
   for (const locator of [...paths].sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)))) {
     if (links.has(locator)) {
       const oid = links.get(locator);
       entries.push(oid ? [locator, 0o160000, oid] : [locator, null, null]);
       continue;
     }
-    const file = contained(root, locator, true);
+    const trackedSymlink = symlinks.has(locator);
+    const file = contained(root, locator, true, true, trackedSymlink);
+    if (trackedSymlink && fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      entries.push([locator, 0o120000, digest(fs.readlinkSync(file, { encoding: "buffer" }))]);
+      continue;
+    }
     if (!fs.existsSync(file)) { entries.push([locator, null, null]); continue; }
     const stat = fs.statSync(file); if (!stat.isFile()) fail("invalid_candidate", `not a file: ${locator}`);
     const mode = kind === "git" ? (stat.mode & 0o100 ? 0o755 : 0o644) : stat.mode & 0o777;
@@ -239,12 +249,15 @@ export function verifyHistoricalCommit(root: string, value: unknown): void {
     const rows = gitBytes(root, ["--literal-pathspecs", "ls-tree", "-z", fact.commit, "--", locator]).toString("utf8").split("\0");
     const tree = rows.find((row) => row.slice(row.indexOf("\t") + 1) === locator);
     if (!tree) { entries.push([locator, null, null]); continue; }
-    const matched = /^(100644|100755|160000) (blob|commit) ([a-f0-9]+)\t/.exec(tree);
+    const matched = /^(100644|100755|120000|160000) (blob|commit) ([a-f0-9]+)\t/.exec(tree);
     if (!matched) fail("invalid_git_fact", locator);
     if (matched[1] === "160000" && matched[2] === "commit") { entries.push([locator, 0o160000, matched[3] ?? ""]); continue; }
     if (matched[2] !== "blob" || matched[1] === "160000") fail("invalid_git_fact", locator);
     const bytes = gitBytes(root, ["cat-file", "blob", matched[3] ?? ""]);
-    entries.push([locator, matched[1] === "100755" ? 0o755 : 0o644, digest(bytes)]);
+    let mode = 0o644;
+    if (matched[1] === "100755") mode = 0o755;
+    if (matched[1] === "120000") mode = 0o120000;
+    entries.push([locator, mode, digest(bytes)]);
   }
   if (`sha256:${digest(JSON.stringify(entries))}` !== fact.candidate.content_ref) fail("candidate_mismatch", "commit tree differs from delivered content");
 }

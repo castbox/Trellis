@@ -469,30 +469,86 @@ verify_candidate(Path.cwd(),json.loads(sys.argv[1]))
     }
   });
 
-  it("rejects committed directories and symlinks without writing the Task", () => {
+  it("hashes tracked Git symlink text across Python, SDK and exact Delivery trees", () => {
+    git(root, "init", "-q");
+    git(root, "config", "core.symlinks", "true");
+    const locator = ".claude/skills/release";
+    const link = path.join(root, locator);
+    const target = "../../artifact.txt";
+    const expected = (mode: number | null, bytes: string | null) =>
+      digest(JSON.stringify([[locator, mode, bytes === null ? null : createHash("sha256").update(bytes).digest("hex")]]));
+    const observe = () => {
+      const current = candidate(true, [locator]);
+      expect(computeCandidateContentRef(root, [locator], "git")).toBe(current.content_ref);
+      return current.content_ref;
+    };
+    const commit = () => {
+      git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "link state");
+      return git(root, "rev-parse", "HEAD");
+    };
+    const rejectCandidate = (selected: string, kind: "git" | "git_free") => {
+      expect(() => computeCandidateContentRef(root, [selected], kind)).toThrow("invalid_locator");
+      const result = run(root, "delivery", ["candidate", "--kind", kind, "--paths", selected]);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("invalid_locator");
+    };
+
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(target, link);
+    rejectCandidate(locator, "git");
+    git(root, "add", "artifact.txt", locator);
+    const head = commit();
+    expect(observe()).toBe(expected(0o120000, target));
+    rejectCandidate(locator, "git_free");
+    fs.writeFileSync(path.join(root, "artifact.txt"), "different target bytes");
+    expect(observe()).toBe(expected(0o120000, target));
+    git(root, "restore", "artifact.txt");
+
+    prepare(d1, "local_commit");
+    const current = ready(true, [locator]);
+    const fact = { result_id: "tracked-link", owner_id: native.workflow.owners.delivery, evidence: [ref("plan.md")], candidate: current, profile: "local_commit" as const, commit: head };
+    expect(() => verifyHistoricalCommit(root, fact)).not.toThrow();
+    expect(apply(operation("record_delivery", "delivery", { expected_phase: "publishing", result: fact }, d1)).phase).toBe("delivered");
+
+    fs.unlinkSync(link);
+    const dangling = "../../../missing-target";
+    fs.symlinkSync(dangling, link);
+    expect(observe()).toBe(expected(0o120000, dangling));
+    expect(() => verifyCandidate(root, current)).toThrow("candidate_mismatch");
+    expect(() => verifyHistoricalCommit(root, fact)).not.toThrow();
+    fs.unlinkSync(link);
+    expect(observe()).toBe(expected(null, null));
+    fs.writeFileSync(link, target, { mode: 0o644 });
+    expect(observe()).toBe(expected(0o644, target));
+    git(root, "add", locator);
+    expect(observe()).toBe(expected(0o644, target));
+
+    git(root, "restore", "--staged", "--worktree", locator);
+    const directory = path.dirname(link);
+    fs.renameSync(directory, path.join(root, "moved-skills"));
+    fs.symlinkSync("../moved-skills", directory, "dir");
+    rejectCandidate(locator, "git");
+  });
+
+  it("rejects committed directories without writing the Task", () => {
     git(root, "init", "-q");
     fs.mkdirSync(path.join(root, "directory"));
     fs.writeFileSync(path.join(root, "directory/child"), "child");
-    fs.symlinkSync("artifact.txt", path.join(root, "link"));
-    git(root, "add", "artifact.txt", "directory", "link");
+    git(root, "add", "artifact.txt", "directory");
     git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "entry types");
     git(root, "update-index", "--add", "--cacheinfo", `160000,${git(root, "rev-parse", "HEAD")},gitlink`);
     git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "gitlink");
     prepare(d1, "local_commit");
     const before = fs.readFileSync(path.join(root, task, "task.json"));
-    for (const locator of ["directory", "link"]) {
-      const head = git(root, "rev-parse", "HEAD");
-      const request = operation("record_delivery", "delivery", { expected_phase: "planning", historical_success: true, result: { result_id: "unsupported", owner_id: native.workflow.owners.delivery, evidence: [ref("plan.md")], candidate: { kind: "git", paths: [locator], content_ref: digest("placeholder"), head_ref: head, base_ref: null }, profile: "local_commit", commit: head } }, d1);
-      const result = run(root, "delivery", ["apply", "--task", task, "--input", JSON.stringify(request)]);
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain("invalid_git_fact");
-      expect(fs.readFileSync(path.join(root, task, "task.json"))).toEqual(before);
-    }
-    for (const [locator, code] of [["directory", "invalid_candidate"], ["link", "invalid_locator"]]) {
-      const result = run(root, "delivery", ["candidate", "--kind", "git", "--paths", locator]);
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain(code);
-    }
+    const head = git(root, "rev-parse", "HEAD");
+    const request = operation("record_delivery", "delivery", { expected_phase: "planning", historical_success: true, result: { result_id: "unsupported", owner_id: native.workflow.owners.delivery, evidence: [ref("plan.md")], candidate: { kind: "git", paths: ["directory"], content_ref: digest("placeholder"), head_ref: head, base_ref: null }, profile: "local_commit", commit: head } }, d1);
+    const result = run(root, "delivery", ["apply", "--task", task, "--input", JSON.stringify(request)]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("invalid_git_fact");
+    expect(fs.readFileSync(path.join(root, task, "task.json"))).toEqual(before);
+    const capture = run(root, "delivery", ["candidate", "--kind", "git", "--paths", "directory"]);
+    expect(capture.status).toBe(1);
+    expect(capture.stderr).toContain("invalid_candidate");
   });
 
   it("isolates Python candidate and historical blob reads from a different real repository", () => {
